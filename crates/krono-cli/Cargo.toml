@@ -1,0 +1,7 @@
+[package]
+name = "krono-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+krono-core = { path = "../krono-core" }
