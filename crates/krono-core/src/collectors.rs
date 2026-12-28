@@ -2,6 +2,7 @@ use std::time::{Duration, SystemTime};
 
 use sysinfo::{Disks, ProcessRefreshKind, ProcessesToUpdate, System};
 
+use crate::control::{self, ProcessAction, ProcessError};
 use crate::{CpuMetrics, DiskInfo, MemoryMetrics, ProcessInfo, ProcessStatus, SystemSnapshot};
 
 /// Intervalo minimo recomendado
@@ -79,6 +80,21 @@ impl SystemCollector {
             disks,
             processes,
         }
+    }
+
+    /// Ejecutar accion de control
+    pub fn control_process(&mut self, pid: u32, action: ProcessAction) -> Result<(), ProcessError> {
+        control::apply_process_action(&mut self.system, pid, action)
+    }
+
+    /// Solicitar el cierre ordenado de un proceso
+    pub fn terminate_process(&mut self, pid: u32) -> Result<(), ProcessError> {
+        self.control_process(pid, ProcessAction::Terminate)
+    }
+
+    /// Termina forzosamente un  proceso de inmediato
+    pub fn kill_process(&mut self, pid: u32) -> Result<(), ProcessError> {
+        self.control_process(pid, ProcessAction::Kill)
     }
 
     /// Definir que campos de cada proces refrescar
