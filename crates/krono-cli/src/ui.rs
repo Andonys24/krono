@@ -5,7 +5,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Gauge, Paragraph, Row, Sparkline, Table, Wrap};
 
-use crate::app::{App, StatusKind};
+use crate::app::{App, FocusPanel, StatusKind};
 use crate::input::InputMode;
 
 /// Dibuja la interfaz completa en el frame actual.
@@ -209,10 +209,33 @@ fn render_memory_panel(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(sparkline, spark_area);
 }
 
-fn render_disks_panel(frame: &mut Frame, area: Rect, app: &App) {
+fn render_disks_panel(frame: &mut Frame, area: Rect, app: &mut App) {
+    let total_disks = app.snapshot.disks.len();
+    let is_focused = app.focus == FocusPanel::Disks;
+
+    app.disk_selection
+        .sync(&app.snapshot.disks, |d| &d.mount_point);
+
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let visible_range = app.disk_selection.visible_range(total_disks, inner_height);
+
+    let scroll_hint = if total_disks > visible_range.len() && !visible_range.is_empty() {
+        let up = if visible_range.start > 0 { "▲" } else { "" };
+        let down = if visible_range.end < total_disks {
+            "▼"
+        } else {
+            ""
+        };
+        let pos = app.disk_selection.selected_index().map_or(1, |i| i + 1);
+        format!(" [{pos}/{total_disks}] {up}{down}")
+    } else {
+        String::new()
+    };
+
     let block = Block::default()
-        .title(format!(" Discos ({}) ", app.snapshot.disks.len()))
-        .borders(Borders::ALL);
+        .title(format!(" Discos ({total_disks}){scroll_hint} "))
+        .borders(Borders::ALL)
+        .border_style(panel_border_style(is_focused));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -220,7 +243,7 @@ fn render_disks_panel(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    if app.snapshot.disks.is_empty() {
+    if total_disks == 0 {
         frame.render_widget(
             Paragraph::new("Sin discos detectados").style(Style::default().fg(Color::DarkGray)),
             inner,
@@ -228,11 +251,15 @@ fn render_disks_panel(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let visible_disks = app.snapshot.disks.len().min(inner.height as usize);
-    let constraints = vec![Constraint::Length(1); visible_disks];
+    let visible_slice = &app.snapshot.disks[visible_range.clone()];
+    let constraints = vec![Constraint::Length(1); visible_slice.len()];
     let rows = Layout::vertical(constraints).split(inner);
+    let selected_idx = app.disk_selection.selected_index();
 
-    for (disk, row_area) in app.snapshot.disks.iter().zip(rows.iter()) {
+    for ((disk_idx, disk), row_area) in (visible_range.start..)
+        .zip(visible_slice.iter())
+        .zip(rows.iter())
+    {
         let used = disk.total_bytes.saturating_sub(disk.available_bytes);
         let pct = if disk.total_bytes == 0 {
             0.0
@@ -240,8 +267,31 @@ fn render_disks_panel(frame: &mut Frame, area: Rect, app: &App) {
             (used as f64 / disk.total_bytes as f64 * 100.0) as f32
         };
 
+        let is_selected = is_focused && selected_idx == Some(disk_idx);
+        let gauge_area = if is_focused {
+            let [cursor_area, bar_area] =
+                Layout::horizontal([Constraint::Length(2), Constraint::Min(1)]).areas(*row_area);
+            let marker = if is_selected { "> " } else { "  " };
+            frame.render_widget(
+                Paragraph::new(marker).style(
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                cursor_area,
+            );
+            bar_area
+        } else {
+            *row_area
+        };
+
+        let mut gauge_style = Style::default().fg(usage_color(pct)).bg(Color::DarkGray);
+        if is_selected {
+            gauge_style = gauge_style.add_modifier(Modifier::BOLD);
+        }
+
         let gauge = Gauge::default()
-            .gauge_style(Style::default().fg(usage_color(pct)).bg(Color::DarkGray))
+            .gauge_style(gauge_style)
             .ratio((pct as f64 / 100.0).clamp(0.0, 1.0))
             .label(format!(
                 "{} ({}) {} / {} ({:.1}%)",
@@ -252,7 +302,7 @@ fn render_disks_panel(frame: &mut Frame, area: Rect, app: &App) {
                 pct
             ))
             .use_unicode(true);
-        frame.render_widget(gauge, *row_area);
+        frame.render_widget(gauge, gauge_area);
     }
 }
 
@@ -260,6 +310,11 @@ fn render_processes_table(frame: &mut Frame, area: Rect, app: &mut App) {
     let processes = app.query.apply(&app.snapshot.processes);
     let shown = processes.len();
     let total = app.snapshot.processes.len();
+    let is_focused = app.focus == FocusPanel::Processes;
+
+    app.process_selection.sync(&processes, |p| &p.pid);
+    app.table_state
+        .select(app.process_selection.selected_index());
 
     if shown == 0 {
         app.table_state.select(None);
@@ -314,13 +369,18 @@ fn render_processes_table(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let table = Table::new(rows, widths)
         .header(header)
-        .block(Block::default().title(title).borders(Borders::ALL))
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(panel_border_style(is_focused)),
+        )
         .row_highlight_style(
             Style::default()
                 .bg(Color::DarkGray)
                 .add_modifier(Modifier::BOLD),
         )
-        .highlight_symbol("> ");
+        .highlight_symbol(if is_focused { "> " } else { "  " });
 
     frame.render_stateful_widget(table, area, &mut app.table_state);
 }
@@ -383,14 +443,17 @@ fn render_context_bar(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
-    let text = match app.input_mode {
-        InputMode::Normal => {
-            " [↑/↓ j/k] navegar  [c/m/p/n] ordenar  [s] invertir  [/] buscar  [t] term  [x] kill  [r] refrescar  [q] salir"
+    let text = match (app.input_mode, app.focus) {
+        (InputMode::Normal, FocusPanel::Processes) => {
+            " [Tab] discos  [↑/↓ j/k] navegar  [c/m/p/n] ordenar  [s] invertir  [/] buscar  [t] term  [x] kill  [r] refrescar  [q] salir"
         }
-        InputMode::Search => {
+        (InputMode::Normal, FocusPanel::Disks) => {
+            " [Tab / Esc] volver a procesos  [↑/↓ j/k] desplazar discos  [Home/End] inicio/fin  [r] refrescar  [q] salir"
+        }
+        (InputMode::Search, _) => {
             " [Texto] filtrar en vivo  [Backspace] borrar  [Enter] aplicar filtro  [Esc] cancelar"
         }
-        InputMode::ConfirmAction => {
+        (InputMode::ConfirmAction, _) => {
             " [s / y / Enter] ejecutar accion sobre el proceso  [n / Esc] cancelar"
         }
     };
@@ -402,6 +465,14 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         ))),
         area,
     );
+}
+
+fn panel_border_style(focused: bool) -> Style {
+    if focused {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default()
+    }
 }
 
 fn sort_header_cell(

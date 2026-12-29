@@ -15,6 +15,7 @@ pub enum Action {
     Quit,
     Escape,
     Refresh,
+    ToggleFocus,
     MoveUp,
     MoveDown,
     PageUp,
@@ -68,6 +69,8 @@ fn map_normal_key(key: KeyEvent) -> Option<Action> {
         (KeyCode::End, KeyModifiers::NONE) | (KeyCode::Char('G'), KeyModifiers::SHIFT) => {
             Some(Action::SelectLast)
         }
+        (KeyCode::Tab, KeyModifiers::NONE)
+        | (KeyCode::BackTab, KeyModifiers::SHIFT | KeyModifiers::NONE) => Some(Action::ToggleFocus),
 
         (KeyCode::Char('c'), KeyModifiers::NONE) => Some(Action::SortBy(ProcessSortBy::Cpu)),
         (KeyCode::Char('m'), KeyModifiers::NONE) => Some(Action::SortBy(ProcessSortBy::Memory)),
@@ -138,6 +141,10 @@ mod tests {
                 InputMode::Normal
             ),
             Some(Action::EnterSearch)
+        );
+        assert_eq!(
+            map_key(press(KeyCode::Tab, KeyModifiers::NONE), InputMode::Normal),
+            Some(Action::ToggleFocus)
         );
     }
 

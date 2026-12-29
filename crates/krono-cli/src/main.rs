@@ -1,6 +1,7 @@
 mod app;
 mod cli;
 mod input;
+mod selection;
 mod ui;
 
 use std::{

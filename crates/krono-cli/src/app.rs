@@ -8,10 +8,27 @@ use ratatui::{Frame, widgets::TableState};
 
 use crate::{
     input::{Action, InputMode},
+    selection::KeyedSelection,
     ui,
 };
 
 const PAGE_STEP: isize = 10;
+
+/// Panel que recibe las teclas de navegación vertical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusPanel {
+    Processes,
+    Disks,
+}
+
+impl FocusPanel {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Processes => Self::Disks,
+            Self::Disks => Self::Processes,
+        }
+    }
+}
 
 /// Acción destructiva pendiente de confirmación sobre un PID concreto.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,8 +56,10 @@ pub struct App {
     pub(crate) history: MetricsHistory,
     pub(crate) snapshot: SystemSnapshot,
     pub(crate) query: ProcessQuery,
+    pub(crate) focus: FocusPanel,
+    pub(crate) process_selection: KeyedSelection<u32>,
+    pub(crate) disk_selection: KeyedSelection<String>,
     pub(crate) table_state: TableState,
-    pub(crate) selected_pid: Option<u32>,
     pub(crate) input_mode: InputMode,
     pub(crate) search_input: String,
     search_backup: String,
@@ -65,8 +84,10 @@ impl App {
             history,
             snapshot,
             query: ProcessQuery::default(),
+            focus: FocusPanel::Processes,
+            process_selection: KeyedSelection::new(),
+            disk_selection: KeyedSelection::new(),
             table_state: TableState::default(),
-            selected_pid: None,
             input_mode: InputMode::Normal,
             search_input: String::new(),
             search_backup: String::new(),
@@ -76,7 +97,7 @@ impl App {
             should_quit: false,
         };
 
-        app.sync_selection();
+        app.sync_selections();
         app
     }
 
@@ -85,6 +106,7 @@ impl App {
         let snapshot = self.collector.collect();
         self.history.record(&snapshot);
         self.snapshot = snapshot;
+        self.sync_selections();
     }
 
     pub fn quit(&mut self) {
@@ -99,7 +121,9 @@ impl App {
                 false
             }
             Action::Escape => {
-                if !self.search_input.is_empty() {
+                if self.focus == FocusPanel::Disks {
+                    self.focus = FocusPanel::Processes;
+                } else if !self.search_input.is_empty() {
                     self.clear_search();
                 } else if self.status_message.is_some() {
                     self.status_message = None;
@@ -112,6 +136,11 @@ impl App {
                 self.status_message = None;
                 self.tick();
                 true
+            }
+            Action::ToggleFocus => {
+                self.status_message = None;
+                self.focus = self.focus.toggle();
+                false
             }
             Action::MoveUp => {
                 self.status_message = None;
@@ -198,61 +227,53 @@ impl App {
     }
 
     /// Mantiene la seleccion sincronizada con el mismo PID tras cada tick, filtro o reordenamiento.
-    fn sync_selection(&mut self) {
+    fn sync_selections(&mut self) {
         let visible = self.query.apply(&self.snapshot.processes);
-        if visible.is_empty() {
-            self.selected_pid = None;
-            self.table_state.select(None);
-            return;
-        }
+        self.process_selection.sync(&visible, |p| &p.pid);
+        self.table_state
+            .select(self.process_selection.selected_index());
 
-        if let Some(pid) = self.selected_pid
-            && let Some(idx) = visible.iter().position(|p| p.pid == pid)
-        {
-            self.table_state.select(Some(idx));
-            return;
-        }
-
-        let fallback_idx = self
-            .table_state
-            .selected()
-            .unwrap_or(0)
-            .min(visible.len() - 1);
-        self.table_state.select(Some(fallback_idx));
-        self.selected_pid = Some(visible[fallback_idx].pid);
+        self.disk_selection
+            .sync(&self.snapshot.disks, |d| &d.mount_point);
     }
 
     fn move_selection(&mut self, delta: isize) {
-        let visible = self.query.apply(&self.snapshot.processes);
-        if visible.is_empty() {
-            self.selected_pid = None;
-            self.table_state.select(None);
-            return;
+        match self.focus {
+            FocusPanel::Processes => {
+                let visible = self.query.apply(&self.snapshot.processes);
+                self.process_selection.move_by(&visible, delta, |p| &p.pid);
+                self.table_state
+                    .select(self.process_selection.selected_index());
+            }
+            FocusPanel::Disks => {
+                self.disk_selection
+                    .move_by(&self.snapshot.disks, delta, |d| &d.mount_point);
+            }
         }
-
-        let current = self
-            .selected_pid
-            .and_then(|pid| visible.iter().position(|p| p.pid == pid))
-            .or_else(|| self.table_state.selected())
-            .unwrap_or(0)
-            .min(visible.len() - 1);
-
-        let next = current.saturating_add_signed(delta).min(visible.len() - 1);
-        self.table_state.select(Some(next));
-        self.selected_pid = Some(visible[next].pid);
     }
 
     fn select_edge(&mut self, first: bool) {
-        let visible = self.query.apply(&self.snapshot.processes);
-        if visible.is_empty() {
-            self.selected_pid = None;
-            self.table_state.select(None);
-            return;
+        match self.focus {
+            FocusPanel::Processes => {
+                let visible = self.query.apply(&self.snapshot.processes);
+                if first {
+                    self.process_selection.select_first(&visible, |p| &p.pid);
+                } else {
+                    self.process_selection.select_last(&visible, |p| &p.pid);
+                }
+                self.table_state
+                    .select(self.process_selection.selected_index());
+            }
+            FocusPanel::Disks => {
+                if first {
+                    self.disk_selection
+                        .select_first(&self.snapshot.disks, |d| &d.mount_point);
+                } else {
+                    self.disk_selection
+                        .select_last(&self.snapshot.disks, |d| &d.mount_point);
+                }
+            }
         }
-
-        let idx = if first { 0 } else { visible.len() - 1 };
-        self.table_state.select(Some(idx));
-        self.selected_pid = Some(visible[idx].pid);
     }
 
     fn set_sort(&mut self, sort_by: ProcessSortBy) {
@@ -266,7 +287,7 @@ impl App {
             ProcessSortBy::Cpu | ProcessSortBy::Memory => SortDirection::Descending,
             ProcessSortBy::Pid | ProcessSortBy::Name => SortDirection::Ascending,
         };
-        self.sync_selection();
+        self.sync_selections();
     }
 
     fn toggle_sort_direction(&mut self) {
@@ -274,30 +295,35 @@ impl App {
             SortDirection::Ascending => SortDirection::Descending,
             SortDirection::Descending => SortDirection::Ascending,
         };
-        self.sync_selection();
+        self.sync_selections();
     }
 
     fn apply_search_buffer(&mut self) {
         let trimmed = self.search_input.trim();
         self.query.filter = (!trimmed.is_empty()).then(|| self.search_input.clone());
-        self.sync_selection();
+        self.sync_selections();
     }
 
     fn clear_search(&mut self) {
         self.search_input.clear();
         self.search_backup.clear();
         self.query.filter = None;
-        self.sync_selection();
+        self.sync_selections();
     }
 
     fn request_process_action(&mut self, action: ProcessAction) {
+        if self.focus != FocusPanel::Processes {
+            return;
+        }
+
         let visible = self.query.apply(&self.snapshot.processes);
         let target = self
-            .selected_pid
-            .and_then(|pid| visible.iter().find(|p| p.pid == pid).copied())
+            .process_selection
+            .selected_key()
+            .and_then(|&pid| visible.iter().find(|p| p.pid == pid).copied())
             .or_else(|| {
-                self.table_state
-                    .selected()
+                self.process_selection
+                    .selected_index()
                     .and_then(|idx| visible.get(idx).copied())
             });
 
@@ -362,13 +388,11 @@ fn format_process_error(err: ProcessError) -> String {
 mod tests {
     use std::time::SystemTime;
 
-    use krono_core::{
-        CpuMetrics, MemoryMetrics, ProcessInfo, ProcessSortBy, ProcessStatus, SortDirection,
-    };
+    use krono_core::{CpuMetrics, DiskInfo, MemoryMetrics, ProcessInfo, ProcessStatus};
 
     use super::*;
 
-    fn snapshot_with_processes(processes: Vec<ProcessInfo>) -> SystemSnapshot {
+    fn snapshot_with(processes: Vec<ProcessInfo>, disks: Vec<DiskInfo>) -> SystemSnapshot {
         SystemSnapshot {
             timestamp: SystemTime::UNIX_EPOCH,
             cpu: CpuMetrics {
@@ -383,7 +407,7 @@ mod tests {
                 swap_total_bytes: 0,
                 swap_used_bytes: 0,
             },
-            disks: Vec::new(),
+            disks,
             processes,
         }
     }
@@ -399,14 +423,27 @@ mod tests {
         }
     }
 
-    fn test_app(processes: Vec<ProcessInfo>) -> App {
+    fn disk_item(mount: &str) -> DiskInfo {
+        DiskInfo {
+            name: mount.to_string(),
+            mount_point: mount.to_string(),
+            file_system: "NTFS".to_string(),
+            total_bytes: 1_000,
+            available_bytes: 500,
+            is_removable: false,
+        }
+    }
+
+    fn test_app(processes: Vec<ProcessInfo>, disks: Vec<DiskInfo>) -> App {
         let mut app = App {
             collector: SystemCollector::new(),
             history: MetricsHistory::new(10),
-            snapshot: snapshot_with_processes(processes),
+            snapshot: snapshot_with(processes, disks),
             query: ProcessQuery::default(),
+            focus: FocusPanel::Processes,
+            process_selection: KeyedSelection::new(),
+            disk_selection: KeyedSelection::new(),
             table_state: TableState::default(),
-            selected_pid: None,
             input_mode: InputMode::Normal,
             search_input: String::new(),
             search_backup: String::new(),
@@ -415,78 +452,111 @@ mod tests {
             refresh_interval: Duration::from_millis(500),
             should_quit: false,
         };
-        app.sync_selection();
+        app.sync_selections();
         app
     }
 
     #[test]
     fn selection_follows_selected_pid_when_processes_reorder() {
-        let mut app = test_app(vec![
-            proc_item(10, "alpha.exe", 50.0, 100),
-            proc_item(20, "beta.exe", 10.0, 200),
-        ]);
+        let mut app = test_app(
+            vec![
+                proc_item(10, "alpha.exe", 50.0, 100),
+                proc_item(20, "beta.exe", 10.0, 200),
+            ],
+            Vec::new(),
+        );
 
-        // Empieza en PID 10 (índice 0); baja a PID 20 (índice 1).
         app.handle_action(Action::MoveDown);
-        assert_eq!(app.selected_pid, Some(20));
+        assert_eq!(app.process_selection.selected_key(), Some(&20));
         assert_eq!(app.table_state.selected(), Some(1));
 
-        // En el siguiente tick, beta.exe sube a 90% CPU y pasa a la fila 0.
-        app.snapshot = snapshot_with_processes(vec![
-            proc_item(10, "alpha.exe", 5.0, 100),
-            proc_item(20, "beta.exe", 90.0, 200),
-        ]);
-        app.sync_selection();
+        app.snapshot = snapshot_with(
+            vec![
+                proc_item(10, "alpha.exe", 5.0, 100),
+                proc_item(20, "beta.exe", 90.0, 200),
+            ],
+            Vec::new(),
+        );
+        app.sync_selections();
 
-        // La selección debe seguir pegada al PID 20 en su nueva fila (índice 0).
-        assert_eq!(app.selected_pid, Some(20));
+        assert_eq!(app.process_selection.selected_key(), Some(&20));
         assert_eq!(app.table_state.selected(), Some(0));
     }
 
     #[test]
     fn search_filters_live_and_cancel_restores_previous_filter() {
-        let mut app = test_app(vec![
-            proc_item(10, "Discord.exe", 20.0, 500),
-            proc_item(20, "Zed.exe", 30.0, 300),
-        ]);
+        let mut app = test_app(
+            vec![
+                proc_item(10, "Discord.exe", 20.0, 500),
+                proc_item(20, "Zed.exe", 30.0, 300),
+            ],
+            Vec::new(),
+        );
 
         app.handle_action(Action::EnterSearch);
         for ch in "disc".chars() {
             app.handle_action(Action::SearchChar(ch));
         }
-        assert_eq!(app.selected_pid, Some(10));
+        assert_eq!(app.process_selection.selected_key(), Some(&10));
         app.handle_action(Action::ConfirmSearch);
         assert_eq!(app.input_mode, InputMode::Normal);
 
-        // Editar el filtro y cancelar con Esc: debe restaurar "disc".
         app.handle_action(Action::EnterSearch);
         app.handle_action(Action::SearchChar('x'));
-        assert_eq!(app.selected_pid, None);
+        assert_eq!(app.process_selection.selected_key(), None);
         app.handle_action(Action::CancelSearch);
 
         assert_eq!(app.search_input, "disc");
-        assert_eq!(app.selected_pid, Some(10));
+        assert_eq!(app.process_selection.selected_key(), Some(&10));
     }
 
     #[test]
     fn sorting_switches_columns_and_toggles_direction() {
-        let mut app = test_app(vec![
-            proc_item(10, "zeta.exe", 5.0, 900),
-            proc_item(20, "alpha.exe", 25.0, 100),
-        ]);
+        let mut app = test_app(
+            vec![
+                proc_item(10, "zeta.exe", 5.0, 900),
+                proc_item(20, "alpha.exe", 25.0, 100),
+            ],
+            Vec::new(),
+        );
 
-        // Por defecto: CPU desc -> repetir CPU cambia a asc.
         app.handle_action(Action::SortBy(ProcessSortBy::Cpu));
         assert_eq!(app.query.direction, SortDirection::Ascending);
 
-        // Cambiar a Memoria arranca en descendente.
         app.handle_action(Action::SortBy(ProcessSortBy::Memory));
         assert_eq!(app.query.sort_by, ProcessSortBy::Memory);
         assert_eq!(app.query.direction, SortDirection::Descending);
 
-        // Cambiar a Nombre arranca en ascendente.
         app.handle_action(Action::SortBy(ProcessSortBy::Name));
         assert_eq!(app.query.sort_by, ProcessSortBy::Name);
         assert_eq!(app.query.direction, SortDirection::Ascending);
+    }
+
+    #[test]
+    fn tab_focuses_disks_and_scrolls_without_moving_process_selection() {
+        let mut app = test_app(
+            vec![
+                proc_item(10, "alpha.exe", 50.0, 100),
+                proc_item(20, "beta.exe", 10.0, 200),
+            ],
+            vec![disk_item("C:\\"), disk_item("E:\\"), disk_item("F:\\")],
+        );
+
+        app.handle_action(Action::ToggleFocus);
+        assert_eq!(app.focus, FocusPanel::Disks);
+
+        app.handle_action(Action::MoveDown);
+        app.handle_action(Action::MoveDown);
+        assert_eq!(
+            app.disk_selection.selected_key().map(String::as_str),
+            Some("F:\\")
+        );
+        // La seleccion de procesos permaneció intacta en el PID 10.
+        assert_eq!(app.process_selection.selected_key(), Some(&10));
+
+        // Esc desde Discos vuelve a Procesos sin cerrar la aplicación.
+        app.handle_action(Action::Escape);
+        assert_eq!(app.focus, FocusPanel::Processes);
+        assert!(!app.should_quit);
     }
 }
