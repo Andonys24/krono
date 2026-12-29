@@ -1,19 +1,30 @@
 use krono_core::{ProcessSortBy, ProcessStatus, SortDirection, format_bytes};
-use ratatui::{
-    Frame,
-    layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
-    text::{Line, Span},
-    widgets::{Block, Borders, Cell, Gauge, Paragraph, Row, Sparkline, Table, Wrap},
-};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Gauge, Paragraph, Row, Sparkline, Table, Wrap};
 
-use crate::app::App;
+use crate::app::{App, StatusKind};
+use crate::input::InputMode;
 
+/// Dibuja la interfaz completa en el frame actual.
 pub fn render(frame: &mut Frame, app: &mut App) {
-    let [header_area, hardware_area, table_area, footer_area] = Layout::vertical([
+    let show_context_bar = app.input_mode != InputMode::Normal
+        || !app.search_input.is_empty()
+        || app.status_message.is_some();
+
+    let [
+        header_area,
+        hardware_area,
+        table_area,
+        context_area,
+        footer_area,
+    ] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(11),
         Constraint::Min(8),
+        Constraint::Length(if show_context_bar { 1 } else { 0 }),
         Constraint::Length(1),
     ])
     .areas(frame.area());
@@ -22,15 +33,18 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
             .areas(hardware_area);
 
-    let [memory_area, disk_area] =
+    let [memory_area, disks_area] =
         Layout::vertical([Constraint::Length(7), Constraint::Min(4)]).areas(right_area);
 
     render_header(frame, header_area, app);
     render_cpu_panel(frame, cpu_area, app);
     render_memory_panel(frame, memory_area, app);
-    render_disks_panel(frame, disk_area, app);
+    render_disks_panel(frame, disks_area, app);
     render_processes_table(frame, table_area, app);
-    render_footer(frame, footer_area);
+    if show_context_bar {
+        render_context_bar(frame, context_area, app);
+    }
+    render_footer(frame, footer_area, app);
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
@@ -43,9 +57,11 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled(" krono ", title),
         Span::styled("| ", muted),
         Span::raw(format!(
-            "Intervalo: {} ms",
+            "Intervalo: {} ms ",
             app.refresh_interval.as_millis()
         )),
+        Span::styled("| ", muted),
+        Span::raw(format!("Procesos: {} ", app.snapshot.processes.len())),
         Span::styled("| ", muted),
         Span::raw(format!(
             "Historial: {}/{}",
@@ -70,7 +86,6 @@ fn render_cpu_panel(frame: &mut Frame, area: Rect, app: &App) {
             physical
         ))
         .borders(Borders::ALL);
-
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -246,7 +261,6 @@ fn render_processes_table(frame: &mut Frame, area: Rect, app: &mut App) {
     let shown = processes.len();
     let total = app.snapshot.processes.len();
 
-    // Mantiene la fila seleccionada dentro de los límites
     if shown == 0 {
         app.table_state.select(None);
     } else {
@@ -257,11 +271,13 @@ fn render_processes_table(frame: &mut Frame, area: Rect, app: &mut App) {
         app.table_state.select(Some(clamped));
     }
 
-    let header = Row::new(["PID", "Nombre", "Estado", "CPU %", "Memoria"]).style(
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    );
+    let header = Row::new([
+        sort_header_cell("PID", Some(ProcessSortBy::Pid), &app.query),
+        sort_header_cell("Nombre", Some(ProcessSortBy::Name), &app.query),
+        sort_header_cell("Estado", None, &app.query),
+        sort_header_cell("CPU %", Some(ProcessSortBy::Cpu), &app.query),
+        sort_header_cell("Memoria", Some(ProcessSortBy::Memory), &app.query),
+    ]);
 
     let rows: Vec<Row> = processes
         .iter()
@@ -277,15 +293,22 @@ fn render_processes_table(frame: &mut Frame, area: Rect, app: &mut App) {
         .collect();
 
     let widths = [
-        Constraint::Length(8),
+        Constraint::Length(9),
         Constraint::Min(24),
         Constraint::Length(8),
-        Constraint::Length(8),
+        Constraint::Length(9),
         Constraint::Length(12),
     ];
 
+    let filter_tag = app
+        .query
+        .filter
+        .as_deref()
+        .map(|f| format!(" — Filtro: \"{f}\""))
+        .unwrap_or_default();
+
     let title = format!(
-        " Procesos ({shown}/{total}) — Orden: {} ",
+        " Procesos ({shown}/{total}) — Orden: {}{filter_tag} ",
         format_sort_label(app.query.sort_by, app.query.direction)
     );
 
@@ -302,12 +325,115 @@ fn render_processes_table(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_stateful_widget(table, area, &mut app.table_state);
 }
 
-fn render_footer(frame: &mut Frame, area: Rect) {
-    let line = Line::from(Span::styled(
-        " [r] refrescar ahora   [q / Esc / Ctrl+C] salir",
-        Style::default().fg(Color::DarkGray),
-    ));
+fn render_context_bar(frame: &mut Frame, area: Rect, app: &App) {
+    let line = match app.input_mode {
+        InputMode::Search => Line::from(vec![
+            Span::styled(
+                " Buscar (nombre o PID): ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(app.search_input.as_str()),
+            Span::styled("▌", Style::default().fg(Color::Yellow)),
+        ]),
+        InputMode::ConfirmAction => {
+            if let Some(pending) = &app.pending_action {
+                Line::from(vec![
+                    Span::styled(
+                        format!(
+                            " ¿Confirmar {} sobre {} (PID {})? ",
+                            pending.action, pending.name, pending.pid
+                        ),
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "[s/Enter] confirmar   [n/Esc] cancelar",
+                        Style::default().fg(Color::Yellow),
+                    ),
+                ])
+            } else {
+                Line::default()
+            }
+        }
+        InputMode::Normal => {
+            if let Some(status) = &app.status_message {
+                let color = match status.kind {
+                    StatusKind::Info => Color::Green,
+                    StatusKind::Error => Color::Red,
+                };
+                Line::from(Span::styled(
+                    format!(" {} ", status.text),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ))
+            } else {
+                Line::from(vec![
+                    Span::styled(" Filtro activo: ", Style::default().fg(Color::Cyan)),
+                    Span::raw(format!("\"{}\" ", app.search_input)),
+                    Span::styled(
+                        "([/] editar   [Esc] limpiar)",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ])
+            }
+        }
+    };
+
     frame.render_widget(Paragraph::new(line), area);
+}
+
+fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
+    let text = match app.input_mode {
+        InputMode::Normal => {
+            " [↑/↓ j/k] navegar  [c/m/p/n] ordenar  [s] invertir  [/] buscar  [t] term  [x] kill  [r] refrescar  [q] salir"
+        }
+        InputMode::Search => {
+            " [Texto] filtrar en vivo  [Backspace] borrar  [Enter] aplicar filtro  [Esc] cancelar"
+        }
+        InputMode::ConfirmAction => {
+            " [s / y / Enter] ejecutar accion sobre el proceso  [n / Esc] cancelar"
+        }
+    };
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            text,
+            Style::default().fg(Color::DarkGray),
+        ))),
+        area,
+    );
+}
+
+fn sort_header_cell(
+    label: &str,
+    col: Option<ProcessSortBy>,
+    query: &krono_core::ProcessQuery,
+) -> Cell<'static> {
+    if col == Some(query.sort_by) {
+        let arrow = match query.direction {
+            SortDirection::Ascending => "▲",
+            SortDirection::Descending => "▼",
+        };
+        Cell::from(format!("{label} {arrow}")).style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Cell::from(label.to_string()).style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+    }
+}
+
+fn recent_sparkline_data(series: Vec<f32>, max_points: usize) -> Vec<u64> {
+    let start = series.len().saturating_sub(max_points);
+    series[start..]
+        .iter()
+        .map(|v| v.clamp(0.0, 100.0).round() as u64)
+        .collect()
 }
 
 fn usage_color(percent: f32) -> Color {
@@ -345,14 +471,6 @@ fn format_sort_label(sort_by: ProcessSortBy, direction: SortDirection) -> String
     format!("{col} ({dir})")
 }
 
-fn recent_sparkline_data(series: Vec<f32>, max_points: usize) -> Vec<u64> {
-    let start = series.len().saturating_sub(max_points);
-    series[start..]
-        .iter()
-        .map(|v| v.clamp(0.0, 100.0).round() as u64)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -360,18 +478,27 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    use super::*;
+    use crate::app::App;
+    use crate::input::Action;
 
     #[test]
-    fn renders_layout_at_normal_and_compact_sizes_without_panicking() {
+    fn renders_all_modes_at_normal_and_compact_sizes_without_panicking() {
         let mut app = App::new(Duration::from_millis(500));
 
         for (width, height) in [(120, 35), (40, 14)] {
             let backend = TestBackend::new(width, height);
             let mut terminal = Terminal::new(backend).expect("se creó TestBackend");
+
             terminal
                 .draw(|frame| app.render(frame))
-                .expect("el renderizado completó sin error");
+                .expect("render en modo Normal");
+
+            app.handle_action(Action::EnterSearch);
+            app.handle_action(Action::SearchChar('s'));
+            terminal
+                .draw(|frame| app.render(frame))
+                .expect("render en modo Search");
+            app.handle_action(Action::CancelSearch);
         }
     }
 }

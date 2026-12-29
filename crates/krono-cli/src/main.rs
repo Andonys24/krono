@@ -16,11 +16,7 @@ use crossterm::{
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 
-use crate::{
-    app::App,
-    cli::CliArgs,
-    input::{Action, map_key},
-};
+use crate::{app::App, cli::CliArgs, input::map_key};
 
 /// Mantener a terminal en modo TUI
 struct TerminalSession {
@@ -30,7 +26,6 @@ struct TerminalSession {
 impl TerminalSession {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
-
         let mut stdout = io::stdout();
         if let Err(err) = execute!(stdout, EnterAlternateScreen) {
             let _ = disable_raw_mode();
@@ -41,7 +36,6 @@ impl TerminalSession {
         let mut session = Self {
             terminal: Terminal::new(backend)?,
         };
-
         session.terminal.clear()?;
         Ok(session)
     }
@@ -55,9 +49,13 @@ impl Drop for TerminalSession {
     }
 }
 
-fn refresh(app: &mut App, last_tick: &mut Instant) {
-    app.tick();
-    *last_tick = Instant::now();
+fn install_panic_hook() {
+    let original_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        original_hook(panic_info);
+    }));
 }
 
 fn run_loop(session: &mut TerminalSession, app: &mut App) -> io::Result<()> {
@@ -70,16 +68,15 @@ fn run_loop(session: &mut TerminalSession, app: &mut App) -> io::Result<()> {
 
         if event::poll(timeout)?
             && let Event::Key(key) = event::read()?
-            && let Some(action) = map_key(key)
+            && let Some(action) = map_key(key, app.input_mode)
+            && app.handle_action(action)
         {
-            match action {
-                Action::Quit => app.quit(),
-                Action::Refresh => refresh(app, &mut last_tick),
-            }
+            last_tick = Instant::now();
         }
 
         if !app.should_quit && last_tick.elapsed() >= app.refresh_interval {
-            refresh(app, &mut last_tick);
+            app.tick();
+            last_tick = Instant::now();
         }
     }
 
@@ -88,6 +85,8 @@ fn run_loop(session: &mut TerminalSession, app: &mut App) -> io::Result<()> {
 
 fn main() -> io::Result<()> {
     let args = CliArgs::parse();
+    install_panic_hook();
+
     let mut app = App::new(args.refresh_interval());
     let mut session = TerminalSession::enter()?;
 
