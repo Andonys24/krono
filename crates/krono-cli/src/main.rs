@@ -1,6 +1,7 @@
 mod app;
 mod cli;
 mod input;
+mod ui;
 
 use std::{
     io::{self, Stdout},
